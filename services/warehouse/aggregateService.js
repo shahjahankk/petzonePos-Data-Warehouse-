@@ -44,11 +44,13 @@ SELECT
            THEN t.product_total - (CASE WHEN t.subtotal > 0
                                         THEN t.discount * t.product_total / t.subtotal
                                         ELSE 0 END)
+           WHEN t.is_refund = 1 THEN t.product_total
            ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1
            THEN t.clinic_total - (CASE WHEN t.subtotal > 0
                                         THEN t.discount * t.clinic_total / t.subtotal
                                         ELSE 0 END)
+           WHEN t.is_refund = 1 THEN t.clinic_total
            ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 THEN t.product_paid ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 THEN t.product_collected ELSE 0 END),
@@ -59,13 +61,16 @@ SELECT
                       ELSE 0 END)
            ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 THEN t.product_tax ELSE 0 END),
-  SUM(CASE WHEN t.is_real_sale = 1 THEN t.cogs ELSE 0 END),
-  SUM(CASE WHEN t.is_real_sale = 1 THEN t.gross_profit ELSE 0 END),
+  SUM(CASE WHEN t.is_real_sale = 1 OR t.is_refund = 1 THEN t.cogs ELSE 0 END),
+  SUM(CASE WHEN t.is_real_sale = 1 OR t.is_refund = 1 THEN t.gross_profit ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 AND t.product_total > 0 AND t.payment_group = 'CASH' THEN 1 ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 AND t.product_total > 0 AND t.payment_group = 'CARD' THEN 1 ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 AND t.product_total > 0 AND t.payment_group = 'FULLY_CREDIT' THEN 1 ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 AND t.product_total > 0 AND t.payment_group = 'PARTIAL' THEN 1 ELSE 0 END),
-  SUM(CASE WHEN t.is_refund = 1\n           THEN ABS(CASE WHEN COALESCE(t.payment_amount, 0) = 0 THEN t.total ELSE t.payment_amount END)\n           ELSE 0 END),
+  SUM(CASE WHEN t.is_refund = 1
+                AND UPPER(COALESCE(t.payment_method, '')) NOT LIKE 'EXCHANGE%'
+           THEN ABS(CASE WHEN COALESCE(t.payment_amount, 0) = 0 THEN t.total ELSE t.payment_amount END)
+           ELSE 0 END),
   SUM(CASE WHEN t.is_refund = 1 THEN 1 ELSE 0 END),
   SUM(CASE WHEN t.is_settlement = 1 THEN t.payment_amount ELSE 0 END),
   SUM(CASE WHEN t.is_settlement = 1 THEN 1 ELSE 0 END)
@@ -80,11 +85,11 @@ FROM (
     f.product_paid, f.product_collected, f.product_credit,
     f.product_discount, f.product_tax, f.cogs, f.gross_profit,
     CASE
+      WHEN f.is_settlement = 1
+        OR UPPER(COALESCE(f.payment_type, '')) IN ('OUTSTANDING_SETTLEMENT', 'CREDIT_REFUND_SETTLEMENT') THEN 'SETTLEMENT'
       WHEN f.is_refund = 1
         OR UPPER(COALESCE(f.payment_method, '')) IN ('CASH_REFUND', 'REFUND')
         OR UPPER(COALESCE(f.payment_type, '')) = 'REFUND' THEN 'REFUND'
-      WHEN f.is_settlement = 1
-        OR UPPER(COALESCE(f.payment_type, '')) IN ('OUTSTANDING_SETTLEMENT', 'CREDIT_REFUND_SETTLEMENT') THEN 'SETTLEMENT'
       WHEN UPPER(COALESCE(f.payment_method, '')) = 'EXCHANGE'
         OR UPPER(COALESCE(f.payment_type, '')) = 'EXCHANGE' THEN 'EXCHANGE'
       WHEN UPPER(COALESCE(f.payment_method, '')) = 'FULLY_CREDIT' THEN 'FULLY_CREDIT'
@@ -113,11 +118,19 @@ SELECT
   COALESCE(i.user_key, 0),
   i.product_key,
   SUM(i.quantity),
-  SUM(i.total),
+  SUM(CASE WHEN i.is_refund = 1 THEN i.total
+           ELSE i.total - (CASE WHEN s.subtotal > 0
+                                THEN s.discount * i.total / s.subtotal
+                                ELSE 0 END)
+      END),
   SUM(i.cogs),
-  SUM(i.total - i.cogs),
+  SUM(CASE WHEN i.is_refund = 1 THEN i.total
+           ELSE i.total - (CASE WHEN s.subtotal > 0
+                                THEN s.discount * i.total / s.subtotal
+                                ELSE 0 END)
+      END) - SUM(i.cogs),
   COUNT(*),
-  SUM(CASE WHEN i.cost_price = 0 THEN 1 ELSE 0 END)
+  SUM(CASE WHEN i.quantity > 0 AND i.cost_price = 0 THEN 1 ELSE 0 END)
 FROM fact_sale_items i
 INNER JOIN fact_sales s ON s.sale_id = i.sale_id
 WHERE i.date_key IN (${placeholders(n)})
@@ -138,7 +151,11 @@ SELECT
   COALESCE(i.user_key, 0),
   i.service_key,
   SUM(i.quantity),
-  SUM(i.total),
+  SUM(CASE WHEN i.is_refund = 1 THEN i.total
+           ELSE i.total - (CASE WHEN s.subtotal > 0
+                                THEN s.discount * i.total / s.subtotal
+                                ELSE 0 END)
+      END),
   COUNT(*)
 FROM fact_sale_items i
 INNER JOIN fact_sales s ON s.sale_id = i.sale_id
@@ -227,7 +244,7 @@ async function rebuildFinancialMonthly(monthKeys) {
 
     const [sales] = await dwPool.query(
       `SELECT d.month_key, COALESCE(a.scope_key, 0) AS scope_key,
-              SUM(a.gross_sales) AS revenue,
+              SUM(a.product_sales + a.clinic_sales) AS revenue,
               SUM(a.sale_count)  AS sales_count,
               SUM(a.cogs)        AS cogs
          FROM agg_sales_daily a
@@ -289,7 +306,7 @@ async function rebuildFinancialMonthly(monthKeys) {
       grossProfit,
       r.expenses,
       r.income,
-      grossProfit - r.expenses,
+      grossProfit + r.income - r.expenses,
     ];
   });
 

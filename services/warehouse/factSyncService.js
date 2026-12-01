@@ -137,15 +137,30 @@ function classifySale(row) {
   const pt = String(row.payment_type || '').toUpperCase();
   const invoiceNo = String(row.invoice_no || '').toUpperCase();
   const total = Number(row.total) || 0;
-  const isRefund =
+  const isSettlement = pt === 'OUTSTANDING_SETTLEMENT' || pt === 'CREDIT_REFUND_SETTLEMENT';
+  const isRefund = !isSettlement && (
     pm === 'CASH_REFUND' ||
     pm === 'REFUND' ||
     pt === 'CASH_REFUND' ||
     pt === 'REFUND' ||
     invoiceNo.startsWith('RET-') ||
-    total < 0;
-  const isSettlement = pt === 'OUTSTANDING_SETTLEMENT' || pt === 'CREDIT_REFUND_SETTLEMENT';
+    total < 0
+  );
   return { isRefund, isSettlement, isReal: !isRefund && !isSettlement };
+}
+
+function saleCostExpr(saleItemAlias = 'si', inventoryAlias = 'ii') {
+  return `COALESCE((
+    SELECT le.unit_cost
+      FROM inventory_ledger_entries le
+     WHERE le.event_type = 'SALE'
+       AND le.reference_type = 'sale'
+       AND le.inventory_item_id = ${saleItemAlias}.inventory_item_id
+       AND le.reference_id LIKE CONCAT(${saleItemAlias}.sale_id, ':%')
+       AND le.unit_cost IS NOT NULL
+     ORDER BY le.id DESC
+     LIMIT 1
+  ), ${inventoryAlias}.cost_price, 0)`;
 }
 
 async function lineTotalsForSales(saleIds) {
@@ -157,7 +172,7 @@ async function lineTotalsForSales(saleIds) {
             SUM(CASE WHEN ${CLINIC_LINE_SQL} THEN COALESCE(si.total, 0) ELSE 0 END) AS clinic_total,
             SUM(CASE WHEN NOT (${CLINIC_LINE_SQL}) THEN COALESCE(si.total, 0) ELSE 0 END) AS product_total,
             SUM(CASE WHEN NOT (${CLINIC_LINE_SQL})
-                     THEN COALESCE(si.quantity, 0) * COALESCE(ii.cost_price, 0) ELSE 0 END) AS cogs,
+                     THEN COALESCE(si.quantity, 0) * (${saleCostExpr()}) ELSE 0 END) AS cogs,
             COUNT(*) AS line_count
        FROM sale_items si
        LEFT JOIN inventory_items ii ON ii.id = si.inventory_item_id
@@ -172,6 +187,213 @@ async function lineTotalsForSales(saleIds) {
       cogs: num(r.cogs),
       lines: num(r.line_count),
     });
+  }
+  return map;
+}
+
+async function loadReturnBreakdowns(returnIds) {
+  const map = new Map();
+  const ids = [...new Set((returnIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+  if (!ids.length) return map;
+
+  const ph = ids.map(() => '?').join(',');
+  let returns = [];
+  try {
+    const [rows] = await oltpPool.execute(
+      `SELECT r.id, r.original_sale_id, r.return_no,
+              COALESCE(r.refund_amount, r.total_refund, 0) AS total_refund,
+              r.user_id, r.status,
+              ${bizDateKeySql('r.created_at')} AS return_date_key,
+              ${utcSqlDateTime('r.created_at')} AS created_at_utc
+         FROM sales_returns r
+        WHERE r.id IN (${ph})
+          AND UPPER(COALESCE(r.status, 'COMPLETED')) NOT IN ('CANCELLED', 'REJECTED', 'VOID')`,
+      ids
+    );
+    returns = rows;
+  } catch {
+    return map;
+  }
+  if (!returns.length) return map;
+
+  const foundIds = returns.map((r) => Number(r.id));
+  const foundPh = foundIds.map(() => '?').join(',');
+  let items = [];
+  try {
+    const [rows] = await oltpPool.execute(
+      `SELECT id, return_id, inventory_item_id, item_name, sku,
+              quantity, unit_price, refund_amount
+         FROM sales_return_items
+        WHERE return_id IN (${foundPh})
+        ORDER BY id`,
+      foundIds
+    );
+    items = rows;
+  } catch {
+    items = [];
+  }
+
+  const saleIds = [...new Set(returns
+    .map((r) => Number(r.original_sale_id))
+    .filter((id) => Number.isInteger(id) && id > 0))];
+  const salePh = saleIds.map(() => '?').join(',');
+  let sales = [];
+  let originalItems = [];
+  if (saleIds.length) {
+    const [saleRows] = await oltpPool.execute(
+      `SELECT id, tax, discount, subtotal, scope_type, scope_id, user_id
+         FROM sales
+        WHERE id IN (${salePh})`,
+      saleIds
+    );
+    sales = saleRows;
+    await resolveScopesForRows(sales);
+    const [itemRows] = await oltpPool.execute(
+      `SELECT si.id, si.sale_id, si.inventory_item_id, si.clinic_service_id,
+              si.sku, si.name, si.quantity, si.unit_price, si.discount,
+              ${saleCostExpr()} AS cost_price
+         FROM sale_items si
+         LEFT JOIN inventory_items ii ON ii.id = si.inventory_item_id
+        WHERE si.sale_id IN (${salePh})
+        ORDER BY si.id`,
+      saleIds
+    );
+    originalItems = itemRows;
+  }
+
+  const saleMap = new Map(sales.map((s) => [Number(s.id), s]));
+  const originalBySale = new Map();
+  for (const item of originalItems) {
+    const key = Number(item.sale_id);
+    if (!originalBySale.has(key)) originalBySale.set(key, []);
+    originalBySale.get(key).push(item);
+  }
+  const itemsByReturn = new Map();
+  for (const item of items) {
+    const key = Number(item.return_id);
+    if (!itemsByReturn.has(key)) itemsByReturn.set(key, []);
+    itemsByReturn.get(key).push(item);
+  }
+
+  for (const ret of returns) {
+    const sale = saleMap.get(Number(ret.original_sale_id)) || {};
+    const originalList = originalBySale.get(Number(ret.original_sale_id)) || [];
+    const returnItems = itemsByReturn.get(Number(ret.id)) || [];
+    let grossTotal = 0;
+    for (const original of originalList) {
+      grossTotal += num(original.unit_price) * num(original.quantity);
+    }
+
+    let product = 0;
+    let clinic = 0;
+    let cogs = 0;
+    const breakdownItems = [];
+
+    for (const item of returnItems) {
+      const quantity = num(item.quantity);
+      const refundAmount = num(item.refund_amount);
+      let original = null;
+      if (item.inventory_item_id != null) {
+        original = originalList.find((row) => Number(row.inventory_item_id) === Number(item.inventory_item_id)) || null;
+      }
+      if (!original && item.item_name) {
+        const name = String(item.item_name).trim().toLowerCase();
+        original = originalList.find((row) => String(row.name || '').trim().toLowerCase() === name) || null;
+      }
+
+      let netRefund = refundAmount;
+      let costPrice = 0;
+      let inventoryItemId = item.inventory_item_id;
+      let sku = item.sku || null;
+      let name = item.item_name || null;
+      let clinicServiceId = null;
+      let isClinic = false;
+
+      if (original) {
+        const originalQty = num(original.quantity);
+        const gross = num(original.unit_price) * originalQty;
+        const net = Math.max(0, gross - num(original.discount));
+        const share = originalQty > 0 ? Math.min(quantity / originalQty, 1) : 1;
+        const orderDiscount = grossTotal > 0
+          ? num(sale.discount) * gross / grossTotal * share
+          : 0;
+        netRefund = Math.max(0, net * share - orderDiscount);
+        costPrice = num(original.cost_price);
+        inventoryItemId = original.inventory_item_id;
+        sku = original.sku || sku;
+        name = original.name || name;
+        clinicServiceId = original.clinic_service_id;
+        isClinic = clinicServiceId != null
+          || /^CLINIC-/i.test(String(sku || ''))
+          || dims.maps.serviceByName(name) != null;
+      } else {
+        isClinic = /^CLINIC-/i.test(String(sku || ''))
+          || dims.maps.serviceByName(name) != null;
+      }
+
+      const itemCogs = isClinic ? 0 : quantity * costPrice;
+      if (isClinic) clinic += netRefund;
+      else product += netRefund;
+      cogs += itemCogs;
+
+      breakdownItems.push({
+        returnItemId: Number(item.id),
+        inventoryItemId,
+        clinicServiceId,
+        isClinic,
+        sku,
+        name,
+        quantity,
+        unitPrice: num(item.unit_price),
+        netRefund,
+        costPrice,
+        cogs: itemCogs,
+      });
+    }
+
+    if (!breakdownItems.length && num(ret.total_refund) > 0) {
+      product = num(ret.total_refund);
+    }
+
+    map.set(Number(ret.id), {
+      returnNo: ret.return_no || null,
+      originalSaleId: Number(ret.original_sale_id) || null,
+      returnUserId: ret.user_id,
+      dateKey: Number(ret.return_date_key) || 0,
+      createdAtUtc: ret.created_at_utc || null,
+      sale,
+      product,
+      clinic,
+      cogs,
+      items: breakdownItems,
+    });
+  }
+
+  return map;
+}
+
+async function loadReturnTotalsByInvoice(invoices) {
+  const map = new Map();
+  const list = [...new Set((invoices || []).map((v) => String(v || '').trim()).filter(Boolean))];
+  if (!list.length) return map;
+  const ph = list.map(() => '?').join(',');
+  let returns = [];
+  try {
+    const [rows] = await oltpPool.execute(
+      `SELECT id, return_no
+         FROM sales_returns
+        WHERE return_no IN (${ph})
+          AND UPPER(COALESCE(status, 'COMPLETED')) NOT IN ('CANCELLED', 'REJECTED', 'VOID')`,
+      list
+    );
+    returns = rows;
+  } catch {
+    return map;
+  }
+  const breakdowns = await loadReturnBreakdowns(returns.map((r) => r.id));
+  for (const ret of returns) {
+    const breakdown = breakdowns.get(Number(ret.id));
+    if (breakdown) map.set(String(ret.return_no), breakdown);
   }
   return map;
 }
@@ -229,6 +451,11 @@ async function syncSales({
 
     const saleIds = rows.map((r) => Number(r.id));
     const totals = await lineTotalsForSales(saleIds);
+    const refundInvoices = rows
+      .filter((r) => classifySale(r).isRefund)
+      .map((r) => r.invoice_no)
+      .filter(Boolean);
+    const refundTotals = await loadReturnTotalsByInvoice(refundInvoices);
 
     const factRows = [];
     for (const row of rows) {
@@ -253,6 +480,12 @@ async function syncSales({
         clinicTotal = 0;
         cogs = 0;
       }
+      const returnTotal = isRefund ? refundTotals.get(String(row.invoice_no || '')) : null;
+      if (returnTotal) {
+        productTotal = -num(returnTotal.product);
+        clinicTotal = -num(returnTotal.clinic);
+        cogs = -num(returnTotal.cogs);
+      }
 
       // Legacy sales report strips clinic lines and pro-rates payment fields
       // by the product share of the bill. Precompute it so report reads are pure sums.
@@ -270,10 +503,13 @@ async function syncSales({
       if (isReal) {
         if (method === 'FULLY_CREDIT') collected = 0;
         else if (method === 'PARTIAL' || payType === 'PARTIAL' || payStatus === 'PARTIAL') collected = paid;
-        else collected = paid > 0 ? paid : productTotal;
+        else collected = paid > 0 ? paid : (row.payment_amount == null ? productTotal : 0);
       }
       const clinicEligible = isReal
         && !['BILTY_CHARGE', 'CREDIT_REFUND_SETTLEMENT'].includes(payType);
+      const grossProfit = isReal || isRefund
+        ? productTotal + clinicTotal - (isReal ? num(row.discount) : 0) - cogs
+        : 0;
 
       factRows.push([
         id,
@@ -310,7 +546,7 @@ async function syncSales({
         tax,
         collected,
         cogs,
-        isReal ? productTotal - cogs : 0,
+        grossProfit,
         row.deleted_at_utc || null,
       ]);
     }
@@ -451,8 +687,8 @@ async function syncSaleItems({
 
   const select = [
     'si.id', 'si.sale_id', 'si.inventory_item_id', 'si.clinic_service_id',
-    'si.sku', 'si.name', 'si.quantity', 'si.unit_price', 'si.discount', 'si.total',
-    'ii.cost_price',
+    'si.sku', 'si.name', 'si.quantity', 'si.unit_price', 'si.discount',     'si.total',
+    `${saleCostExpr()} AS cost_price`,
     's.scope_type', 's.scope_id', 's.user_id',
     saleCols.has('sale_date') ? "DATE_FORMAT(s.sale_date, '%Y%m%d') AS sale_date_key" : 'NULL AS sale_date_key',
     `${srcDateKeySql('s.created_at')} AS created_date_key`,
@@ -527,6 +763,106 @@ async function syncSaleItems({
         num(row.total),
         costPrice,
         isClinic ? 0 : quantity * costPrice,
+      ]);
+    }
+
+    written += await upsertFacts('fact_sale_items', SALE_ITEM_COLUMNS, factRows, SALE_ITEM_UPDATE);
+    if (rows.length < batchSize) break;
+  }
+
+  return { rows: written, maxId, dateKeys: [...dateKeySet] };
+}
+
+async function syncSaleReturnItems({
+  mode, fromKey, toKey, state, batchSize = BATCH_SIZE,
+}) {
+  try {
+    const [chk] = await oltpPool.execute("SHOW TABLES LIKE 'sales_return_items'");
+    if (!chk.length) return { rows: 0, maxId: 0, dateKeys: [] };
+  } catch {
+    return { rows: 0, maxId: 0, dateKeys: [] };
+  }
+
+  const cols = await dims.oltpColumns('sales_return_items');
+  const tsColumns = cols.has('created_at') ? ['created_at'] : [];
+  let cursor = 0;
+  let written = 0;
+  let maxId = 0;
+  const dateKeySet = new Set();
+
+  for (;;) {
+    const p = buildPredicate({
+      alias: 'ri',
+      idColumn: 'id',
+      tsColumns,
+      mode,
+      highWaterId: state?.last_high_water_id,
+      watermark: state?.last_sync_at,
+      cursor,
+      dateExpr: tzSqlDate('r.created_at'),
+      fromKey,
+      toKey,
+    });
+    const [rows] = await oltpPool.execute(
+      `SELECT ri.id, ri.return_id, ri.inventory_item_id, ri.item_name, ri.sku,
+              ri.quantity, ri.unit_price, ri.refund_amount,
+              r.return_no, r.original_sale_id, r.user_id, r.status,
+              ${bizDateKeySql('r.created_at')} AS return_date_key
+         FROM sales_return_items ri
+         INNER JOIN sales_returns r ON r.id = ri.return_id
+         ${p.where || 'WHERE 1 = 1'}
+         AND UPPER(COALESCE(r.status, 'COMPLETED')) NOT IN ('CANCELLED', 'REJECTED', 'VOID')
+        ORDER BY ri.id ASC LIMIT ?`,
+      [...p.params, batchSize]
+    );
+    if (!rows.length) break;
+
+    const returnIds = [...new Set(rows.map((row) => Number(row.return_id)))];
+    const breakdowns = await loadReturnBreakdowns(returnIds);
+
+    const factRows = [];
+    for (const row of rows) {
+      const id = Number(row.id);
+      maxId = Math.max(maxId, id);
+      cursor = Math.max(cursor, id);
+
+      const breakdown = breakdowns.get(Number(row.return_id));
+      if (!breakdown) continue;
+      const item = breakdown.items.find((entry) => Number(entry.returnItemId) === id);
+      if (!item) continue;
+
+      const dateKey = Number(breakdown.dateKey) || Number(row.return_date_key);
+      if (!Number.isInteger(dateKey) || dateKey <= 0) continue;
+      dateKeySet.add(dateKey);
+
+      const sale = breakdown.sale || {};
+      const isClinic = Boolean(item.isClinic);
+      const productKey = isClinic ? null : dims.maps.product(item.inventoryItemId);
+      const serviceKey = resolveClinicServiceKey({
+        clinic_service_id: item.clinicServiceId,
+        sku: item.sku,
+        name: item.name,
+      });
+
+      factRows.push([
+        -id,
+        Number(breakdown.originalSaleId) || Number(row.original_sale_id),
+        dateKey,
+        scopeKeyOf(sale),
+        dims.maps.user(row.user_id ?? breakdown.returnUserId ?? sale.user_id),
+        productKey,
+        isClinic ? serviceKey : null,
+        isClinic ? 1 : 0,
+        1,
+        0,
+        item.sku || null,
+        item.name || null,
+        -num(item.quantity),
+        num(item.unitPrice),
+        0,
+        -num(item.netRefund),
+        num(item.costPrice),
+        -num(item.cogs),
       ]);
     }
 
@@ -923,6 +1259,7 @@ const SOURCES = [
   { table: 'sales', run: syncSales },
   { table: 'shift_sessions', run: syncShiftSessions },
   { table: 'sale_items', run: syncSaleItems },
+  { table: 'sales_return_items', run: syncSaleReturnItems },
   { table: 'inventory_ledger_entries', run: syncInventoryMovements },
   { table: 'ledger_entries', run: syncLedgerEntries },
   { table: 'financial_vouchers', run: syncExpenses },
@@ -1003,6 +1340,7 @@ module.exports = {
   syncSales,
   syncShiftSessions,
   syncSaleItems,
+  syncSaleReturnItems,
   syncInventoryMovements,
   syncLedgerEntries,
   syncExpenses,

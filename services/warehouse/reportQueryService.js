@@ -242,11 +242,12 @@ async function getSalesReports(user, query = {}) {
          COALESCE(SUM(a.transaction_count), 0) AS total_sales,
          COALESCE(SUM(a.product_sales), 0)     AS product_revenue,
          COALESCE(SUM(a.clinic_sales), 0)      AS clinic_revenue,
-          (SELECT COALESCE(SUM(CASE WHEN f.is_real_sale = 1 AND f.is_refund = 0
+           (SELECT COALESCE(SUM(CASE WHEN f.is_real_sale = 1 AND f.is_refund = 0
                     AND COALESCE(f.product_total, 0) > 0
                     THEN COALESCE(f.product_total, 0) - (CASE WHEN COALESCE(f.subtotal, 0) > 0
                                                               THEN COALESCE(f.discount, 0) * COALESCE(f.product_total, 0) / f.subtotal
                                                               ELSE 0 END)
+                    WHEN f.is_refund = 1 THEN COALESCE(f.product_total, 0)
                     ELSE 0 END), 0)
              FROM fact_sales f
             WHERE f.deleted_at IS NULL
@@ -1234,6 +1235,7 @@ function emptyFinancialReport() {
     grossProfit: 0,
     grossProfitMargin: 0,
     totalExpenses: 0,
+    totalIncome: 0,
     netProfit: 0,
     netProfitMargin: 0,
     zakatDue: 0,
@@ -1304,7 +1306,7 @@ async function getFinancialReports(user, query = {}) {
     const salesFilter = filterSql('a', ctx, { includeUser: false });
     const [salesMonthRows] = await dwPool.execute(
       `SELECT d.month_key,
-              SUM(a.gross_sales) AS revenue,
+              SUM(a.product_sales + a.clinic_sales) AS revenue,
               SUM(a.sale_count)  AS sales_count,
               SUM(a.cogs)        AS cogs
          FROM agg_sales_daily a
@@ -1354,13 +1356,14 @@ async function getFinancialReports(user, query = {}) {
     const totalExpenses = monthRows.reduce((s, r) => s + num(r.expenses), 0);
     const totalIncome = monthRows.reduce((s, r) => s + num(r.income), 0);
     const grossProfit = totalRevenue - totalCogs;
-    const netProfit = grossProfit - totalExpenses;
+    const netProfit = grossProfit + totalIncome - totalExpenses;
 
     report.totalRevenue = totalRevenue;
     report.totalCostOfGoods = totalCogs;
     report.grossProfit = grossProfit;
     report.grossProfitMargin = totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0;
     report.totalExpenses = totalExpenses;
+    report.totalIncome = totalIncome;
     report.netProfit = netProfit;
     report.netProfitMargin = totalRevenue > 0 ? (netProfit / totalRevenue) * 100 : 0;
     report.operatingCashFlow = totalIncome;
@@ -1371,12 +1374,14 @@ async function getFinancialReports(user, query = {}) {
       const revenue = num(r.revenue);
       const cogs = num(r.cogs);
       const expenses = num(r.expenses);
+      const income = num(r.income);
       return {
         month: monthKeyToYearMonth(r.month_key),
         revenue,
         cogs,
         expenses,
-        profit: revenue - cogs - expenses,
+        income,
+        profit: revenue - cogs + income - expenses,
       };
     });
     report.expensesByPeriod = monthRows
