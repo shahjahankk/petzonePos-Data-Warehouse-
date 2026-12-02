@@ -1,10 +1,10 @@
-/**
- * OLTP → warehouse fact extraction and upsert.
+﻿/**
+ * OLTP â†’ warehouse fact extraction and upsert.
  *
  * Each extractor supports three modes:
- *   incremental — rows newer than the stored watermark / high-water id
- *   window      — rows whose business date falls in [fromKey, toKey]
- *   full        — everything (used by backfill/rebuild)
+ *   incremental â€” rows newer than the stored watermark / high-water id
+ *   window      â€” rows whose business date falls in [fromKey, toKey]
+ *   full        â€” everything (used by backfill/rebuild)
  *
  * Every write is an idempotent upsert, so overlapping windows and re-runs are safe.
  */
@@ -49,9 +49,8 @@ const tzSqlDate = (expr) => `DATE(CONVERT_TZ(${expr}, '${SOURCE_TIMEZONE}', '${R
 const bizDateKeySql = (expr) => `DATE_FORMAT(CONVERT_TZ(${expr}, '${SOURCE_TIMEZONE}', '${REPORT_TIMEZONE}'), '%Y%m%d')`;
 const utcSqlDateTime = (expr) => `CONVERT_TZ(${expr}, '${SOURCE_TIMEZONE}', '+00:00')`;
 
-// Source-timezone date key (no conversion). Used as fallback when sale_date is
-// null so the DW date key matches what OLTP displays (local CET date).
-const srcDateKeySql = (expr) => `DATE_FORMAT(${expr}, '%Y%m%d')`;
+const srcDateCol = (alias, candidates) =>
+  `COALESCE(${candidates.map((column) => `${alias}.${column}`).join(', ')})`;
 const srcDateSql = (expr) => `DATE(${expr})`;
 
 function normalizedScopeType(value) {
@@ -115,9 +114,9 @@ function scopeKeyOf(row, typeField = 'scope_type', idField = 'scope_id') {
   return dims.maps.scopeSync(normalizedScopeType(row[typeField]), row[idField]);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Sales
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 const SALES_COLUMNS = [
   'sale_id', 'invoice_no', 'date_key', 'created_at_utc', 'updated_at_utc',
@@ -413,7 +412,7 @@ async function syncSales({
     's.payment_amount', 's.credit_amount', 's.status',
     's.customer_name', 's.customer_phone',
     cols.has('sale_date') ? "DATE_FORMAT(s.sale_date, '%Y%m%d') AS sale_date_key" : 'NULL AS sale_date_key',
-    `${srcDateKeySql('s.created_at')} AS created_date_key`,
+    `${bizDateKeySql('s.created_at')} AS created_date_key`,
     `${utcSqlDateTime('s.created_at')} AS created_at_utc`,
     cols.has('updated_at') ? `${utcSqlDateTime('s.updated_at')} AS updated_at_utc` : 'NULL AS updated_at_utc',
     cols.has('deleted_at') ? `${utcSqlDateTime('s.deleted_at')} AS deleted_at_utc` : 'NULL AS deleted_at_utc',
@@ -643,9 +642,9 @@ async function syncShiftSessions({
   return { rows: written, maxId, dateKeys: [...dateKeySet] };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Sale items
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 const SALE_ITEM_COLUMNS = [
   'sale_item_id', 'sale_id', 'date_key', 'scope_key', 'user_key',
@@ -691,7 +690,7 @@ async function syncSaleItems({
     `${saleCostExpr()} AS cost_price`,
     's.scope_type', 's.scope_id', 's.user_id',
     saleCols.has('sale_date') ? "DATE_FORMAT(s.sale_date, '%Y%m%d') AS sale_date_key" : 'NULL AS sale_date_key',
-    `${srcDateKeySql('s.created_at')} AS created_date_key`,
+    `${bizDateKeySql('s.created_at')} AS created_date_key`,
     saleCols.has('credit_status') ? 's.credit_status' : 'NULL AS credit_status',
     's.payment_method', 's.payment_type',
   ].join(', ');
@@ -873,9 +872,9 @@ async function syncSaleReturnItems({
   return { rows: written, maxId, dateKeys: [...dateKeySet] };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Inventory movements
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 const MOVEMENT_COLUMNS = [
   'entry_id', 'date_key', 'scope_key', 'product_key', 'user_key',
@@ -978,9 +977,9 @@ async function syncInventoryMovements({
   return { rows: written, maxId, dateKeys: [...dateKeySet] };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Ledger entries
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 const LEDGER_COLUMNS = [
   'entry_id', 'date_key', 'ledger_id', 'account_name', 'account_type',
@@ -1069,9 +1068,9 @@ async function syncLedgerEntries({
   return { rows: written, maxId, dateKeys: [...dateKeySet] };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Expenses / financial vouchers
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 const EXPENSE_COLUMNS = [
   'voucher_id', 'date_key', 'scope_key', 'user_key', 'voucher_no', 'type',
@@ -1157,9 +1156,9 @@ async function syncExpenses({
   return { rows: written, maxId, dateKeys: [...dateKeySet] };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Sales returns
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 const RETURN_COLUMNS = [
   'return_id', 'date_key', 'scope_key', 'user_key', 'original_sale_id',
@@ -1351,3 +1350,6 @@ module.exports = {
   classifySale,
   BATCH_SIZE,
 };
+
+
+
