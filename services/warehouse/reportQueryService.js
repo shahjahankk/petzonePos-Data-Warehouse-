@@ -98,12 +98,15 @@ async function buildContext(user, query = {}) {
       : await allScopeKeys('BRANCH');
   }
 
-  const branch = query.branch || query.scope;
+  const hasBranchFilter = query.branch !== undefined && query.branch !== null && query.branch !== '';
+  const branch = hasBranchFilter ? query.branch : query.scope;
   if (branch && branch !== 'all') {
-    const keys = unique([
-      ...(await scopeKeysForAlias('BRANCH', branch)),
-      ...(await scopeKeysForAlias('WAREHOUSE', branch)),
-    ]);
+    const keys = hasBranchFilter
+      ? await scopeKeysForAlias('BRANCH', branch)
+      : unique([
+          ...(await scopeKeysForAlias('BRANCH', branch)),
+          ...(await scopeKeysForAlias('WAREHOUSE', branch)),
+        ]);
     ctx.scopeKeys = intersect(ctx.scopeKeys, keys);
   }
 
@@ -346,6 +349,7 @@ async function getSalesReports(user, query = {}) {
       `SELECT a.scope_key,
               COALESCE(d.scope_name, d.scope_id, 'Unknown') AS branch,
               d.scope_id,
+              d.scope_type,
               SUM(a.product_sales) total,
               SUM(a.collected_amount + a.settlement_amount - a.refund_amount) collected,
               SUM(a.credit_amount) credit,
@@ -353,7 +357,7 @@ async function getSalesReports(user, query = {}) {
          FROM agg_sales_daily a
          LEFT JOIN dim_scope d ON d.scope_key = a.scope_key
         WHERE 1 = 1 ${w.sql}
-        GROUP BY a.scope_key, d.scope_name, d.scope_id
+        GROUP BY a.scope_key, d.scope_name, d.scope_id, d.scope_type
         ORDER BY total DESC`,
       w.params
     );
@@ -435,6 +439,7 @@ async function getSalesReports(user, query = {}) {
     const branchList = byBranchRows.map((r) => ({
       branch: r.branch,
       scopeId: r.scope_id,
+      scopeType: r.scope_type,
       total: num(r.total),
       collected: num(r.collected),
       credit: num(r.credit),
