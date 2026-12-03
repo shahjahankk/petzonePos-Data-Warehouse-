@@ -52,9 +52,16 @@ SELECT
                                         ELSE 0 END)
            WHEN t.is_refund = 1 THEN t.clinic_total
            ELSE 0 END),
-  SUM(CASE WHEN t.is_real_sale = 1 THEN t.product_paid ELSE 0 END),
-  SUM(CASE WHEN t.is_real_sale = 1 THEN t.product_collected ELSE 0 END),
-  SUM(CASE WHEN t.is_real_sale = 1 THEN t.product_credit ELSE 0 END),
+  SUM(CASE WHEN t.is_real_sale = 1 THEN t.payment_amount ELSE 0 END),
+  SUM(CASE WHEN t.is_real_sale = 1
+           THEN CASE
+             WHEN t.payment_group = 'FULLY_CREDIT' THEN 0
+             WHEN t.payment_amount > 0 THEN t.payment_amount
+             WHEN t.credit_amount > 0 OR t.payment_group = 'PARTIAL' THEN 0
+             ELSE t.total
+           END
+           ELSE 0 END),
+  SUM(CASE WHEN t.is_real_sale = 1 THEN t.credit_amount ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 AND t.product_total > 0
            THEN (CASE WHEN t.subtotal > 0
                       THEN t.discount * t.product_total / t.subtotal
@@ -63,10 +70,10 @@ SELECT
   SUM(CASE WHEN t.is_real_sale = 1 THEN t.product_tax ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 OR t.is_refund = 1 THEN t.cogs ELSE 0 END),
   SUM(CASE WHEN t.is_real_sale = 1 OR t.is_refund = 1 THEN t.gross_profit ELSE 0 END),
-  SUM(CASE WHEN t.is_real_sale = 1 AND t.product_total > 0 AND t.payment_group = 'CASH' THEN 1 ELSE 0 END),
-  SUM(CASE WHEN t.is_real_sale = 1 AND t.product_total > 0 AND t.payment_group = 'CARD' THEN 1 ELSE 0 END),
-  SUM(CASE WHEN t.is_real_sale = 1 AND t.product_total > 0 AND t.payment_group = 'FULLY_CREDIT' THEN 1 ELSE 0 END),
-  SUM(CASE WHEN t.is_real_sale = 1 AND t.product_total > 0 AND t.payment_group = 'PARTIAL' THEN 1 ELSE 0 END),
+  SUM(CASE WHEN t.is_real_sale = 1 AND t.payment_group = 'CASH' THEN 1 ELSE 0 END),
+  SUM(CASE WHEN t.is_real_sale = 1 AND t.payment_group = 'CARD' THEN 1 ELSE 0 END),
+  SUM(CASE WHEN t.is_real_sale = 1 AND t.payment_group = 'FULLY_CREDIT' THEN 1 ELSE 0 END),
+  SUM(CASE WHEN t.is_real_sale = 1 AND t.payment_group = 'PARTIAL' THEN 1 ELSE 0 END),
   SUM(CASE WHEN t.is_refund = 1
                 AND UPPER(COALESCE(t.payment_method, '')) NOT LIKE 'EXCHANGE%'
            THEN ABS(CASE WHEN COALESCE(t.payment_amount, 0) = 0 THEN t.total ELSE t.payment_amount END)
@@ -81,7 +88,8 @@ FROM (
     COALESCE(f.user_key, 0)   AS user_key,
     COALESCE(f.payment_method, '') AS payment_method,
     f.is_real_sale, f.is_refund, f.is_settlement,
-    f.total, f.subtotal, f.discount, f.product_total, f.clinic_total, f.payment_amount,
+    f.total, f.subtotal, f.discount, f.product_total, f.clinic_total,
+    f.payment_amount, f.credit_amount,
     f.product_paid, f.product_collected, f.product_credit,
     f.product_discount, f.product_tax, f.cogs, f.gross_profit,
     CASE

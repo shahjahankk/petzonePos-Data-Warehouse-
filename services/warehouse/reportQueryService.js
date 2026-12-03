@@ -191,6 +191,7 @@ const contextKey = (ctx) => JSON.stringify(ctx);
 function emptySalesReport() {
   return {
     totalSales: 0,
+    totalInvoices: 0,
     totalTransactions: 0,
     totalRevenue: 0,
     averageTicket: 0,
@@ -242,29 +243,18 @@ async function getSalesReports(user, query = {}) {
 
     const [kpiRows] = await dwPool.execute(
       `SELECT
+        COALESCE(SUM(a.sale_count), 0)        AS total_invoices,
+        COALESCE(SUM(CASE WHEN a.payment_group IN ('CASH', 'CARD', 'MOBILE')
+                          THEN a.sale_count ELSE 0 END), 0) AS fully_paid_count,
+        COALESCE(SUM(CASE WHEN a.payment_group = 'FULLY_CREDIT'
+                          THEN a.transaction_count ELSE 0 END), 0) AS product_credit_count,
          COALESCE(SUM(a.transaction_count), 0) AS total_sales,
          COALESCE(SUM(a.product_sales), 0)     AS product_revenue,
          COALESCE(SUM(a.clinic_sales), 0)      AS clinic_revenue,
-           (SELECT COALESCE(SUM(CASE WHEN f.is_real_sale = 1 AND f.is_refund = 0
-                    AND COALESCE(f.product_total, 0) > 0
-                    THEN COALESCE(f.product_total, 0) - (CASE WHEN COALESCE(f.subtotal, 0) > 0
-                                                              THEN COALESCE(f.discount, 0) * COALESCE(f.product_total, 0) / f.subtotal
-                                                              ELSE 0 END)
-                    WHEN f.is_refund = 1 THEN COALESCE(f.product_total, 0)
-                    ELSE 0 END), 0)
-             FROM fact_sales f
-            WHERE f.deleted_at IS NULL
-              AND f.status = 'COMPLETED'
-              ${fw.sql}) AS total_revenue,
+         COALESCE(SUM(a.product_sales), 0)     AS total_revenue,
          COALESCE(SUM(a.cogs), 0)              AS total_cogs,
          COALESCE(SUM(a.gross_profit), 0)      AS gross_profit,
-          (SELECT COALESCE(SUM(CASE WHEN f.is_real_sale = 1 AND f.is_refund = 0
-                    AND UPPER(COALESCE(f.payment_method, '')) = 'CASH'
-                    THEN COALESCE(f.product_paid, 0) ELSE 0 END), 0)
-             FROM fact_sales f
-            WHERE f.deleted_at IS NULL
-              AND f.status = 'COMPLETED'
-              ${fw.sql}) AS cash_sales,
+         COALESCE(SUM(CASE WHEN a.payment_group = 'CASH' THEN a.product_sales ELSE 0 END), 0) AS cash_sales,
          COALESCE(SUM(CASE WHEN a.payment_group = 'CARD' THEN a.product_sales ELSE 0 END), 0) AS card_sales,
          COALESCE(SUM(CASE WHEN a.payment_group = 'MOBILE' THEN a.product_sales ELSE 0 END), 0) AS mobile_sales,
          COALESCE(SUM(CASE WHEN a.payment_group = 'FULLY_CREDIT' THEN a.product_sales ELSE 0 END), 0) AS fully_credit,
@@ -284,9 +274,9 @@ async function getSalesReports(user, query = {}) {
          COALESCE(SUM(a.credit_count), 0)      AS credit_count,
          COALESCE(SUM(a.partial_count), 0)     AS partial_count
        FROM agg_sales_daily a
-        WHERE 1 = 1 ${w.sql}`,
-       [...fw.params, ...fw.params, ...w.params]
-     );
+       WHERE 1 = 1 ${w.sql}`,
+      w.params
+    );
 
     const k = kpiRows[0] || {};
     const [clinicDiscountRows] = await dwPool.execute(
@@ -318,10 +308,10 @@ async function getSalesReports(user, query = {}) {
 
     const [byDateRows] = await dwPool.execute(
       `SELECT a.date_key,
-              SUM(a.product_sales) total,
+              SUM(a.product_sales + a.clinic_sales) total,
               SUM(a.collected_amount + a.settlement_amount - a.refund_amount) collected,
               SUM(a.credit_amount) credit,
-              SUM(a.transaction_count) transactions
+              SUM(a.sale_count) transactions
          FROM agg_sales_daily a
         WHERE 1 = 1 ${w.sql}
         GROUP BY a.date_key
@@ -333,10 +323,10 @@ async function getSalesReports(user, query = {}) {
       `SELECT a.user_key,
               u.user_id AS user_id,
               COALESCE(u.username, CONCAT('User ', a.user_key)) AS cashier,
-              SUM(a.product_sales) total,
+              SUM(a.product_sales + a.clinic_sales) total,
               SUM(a.collected_amount + a.settlement_amount - a.refund_amount) collected,
               SUM(a.credit_amount) credit,
-              SUM(a.transaction_count) transactions
+              SUM(a.sale_count) transactions
          FROM agg_sales_daily a
          LEFT JOIN dim_user u ON u.user_key = a.user_key
         WHERE 1 = 1 ${w.sql}
@@ -350,10 +340,10 @@ async function getSalesReports(user, query = {}) {
               COALESCE(d.scope_name, d.scope_id, 'Unknown') AS branch,
               d.scope_id,
               d.scope_type,
-              SUM(a.product_sales) total,
+              SUM(a.product_sales + a.clinic_sales) total,
               SUM(a.collected_amount + a.settlement_amount - a.refund_amount) collected,
               SUM(a.credit_amount) credit,
-              SUM(a.transaction_count) transactions
+              SUM(a.sale_count) transactions
          FROM agg_sales_daily a
          LEFT JOIN dim_scope d ON d.scope_key = a.scope_key
         WHERE 1 = 1 ${w.sql}
@@ -391,7 +381,7 @@ async function getSalesReports(user, query = {}) {
          LEFT JOIN dim_user u ON u.user_key = f.user_key
         WHERE f.deleted_at IS NULL
           AND f.status = 'COMPLETED'
-          AND (f.is_refund = 1 OR f.is_settlement = 1 OR f.product_total > 0)
+          AND (f.is_refund = 1 OR f.is_settlement = 1 OR f.product_total > 0 OR f.clinic_total > 0)
           ${fw.sql}
         ORDER BY f.created_at_utc DESC
         LIMIT 20`,
@@ -449,6 +439,7 @@ async function getSalesReports(user, query = {}) {
 
     return {
       totalSales,
+      totalInvoices: num(k.total_invoices),
       totalTransactions: totalSales,
       totalRevenue,
       clinicRevenue: num(k.clinic_revenue),
@@ -456,8 +447,8 @@ async function getSalesReports(user, query = {}) {
       // credit sale cannot skew it (e.g. one 126,100 bill moves PetZone from
       // ~1,700 to ~3,539). Label the card "Avg Ticket (paid sales)" in the UI.
       averageTicket:
-        totalSales > num(k.credit_count)
-          ? (totalRevenue - num(k.fully_credit)) / (totalSales - num(k.credit_count))
+        totalSales > num(k.product_credit_count)
+          ? (totalRevenue - num(k.fully_credit)) / (totalSales - num(k.product_credit_count))
           : 0,
       grossProfit,
       totalCostOfGoods: totalCost,
@@ -479,7 +470,7 @@ async function getSalesReports(user, query = {}) {
       refundTotal,
       refundCount: num(k.refund_count),
       refunds: refundTotal,
-      fullyPaidCount: num(k.cash_count) + num(k.card_count),
+      fullyPaidCount: num(k.fully_paid_count),
       fullyCreditCount: num(k.credit_count),
       partialCount: num(k.partial_count),
       discounts: num(k.discounts),
@@ -502,8 +493,7 @@ async function getSalesReports(user, query = {}) {
         credit: num(r.credit),
       })),
       recentSales: recentRows.map((r) => {
-        const isReal = !r.is_refund && !r.is_settlement;
-        const total = isReal ? num(r.product_total) : num(r.total);
+        const total = num(r.total);
         return {
           id: r.sale_id,
           invoice_no: r.invoice_no || 'N/A',
@@ -513,8 +503,8 @@ async function getSalesReports(user, query = {}) {
           customer_phone: r.customer_phone || '',
           cashier_name: r.username || `User ${r.user_key}`,
           total,
-          payment_amount: isReal ? num(r.product_paid) : num(r.payment_amount),
-          credit_amount: isReal ? num(r.product_credit) : num(r.credit_amount),
+          payment_amount: num(r.payment_amount),
+          credit_amount: num(r.credit_amount),
           payment_method: r.payment_method || 'CASH',
           payment_type: r.payment_type || null,
           payment_status: r.payment_status || r.credit_status || 'COMPLETED',
