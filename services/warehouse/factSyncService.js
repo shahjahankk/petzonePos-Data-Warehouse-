@@ -128,9 +128,16 @@ const SALES_UPDATE = SALES_COLUMNS.filter((c) => c !== 'sale_id');
 function classifySale(row) {
   const pm = String(row.payment_method || '').toUpperCase();
   const pt = String(row.payment_type || '').toUpperCase();
-  const isRefund = pm === 'CASH_REFUND' || pm === 'REFUND' || pt === 'CASH_REFUND' || pt === 'REFUND';
-  const isSettlement = pt === 'OUTSTANDING_SETTLEMENT';
-  return { isRefund, isSettlement, isReal: !isRefund && !isSettlement };
+  const invoiceNo = String(row.invoice_no || '').trim().toUpperCase();
+  const isRefund = pm === 'CASH_REFUND'
+    || pm === 'REFUND'
+    || pt === 'CASH_REFUND'
+    || pt === 'REFUND'
+    || invoiceNo.startsWith('RET-');
+  const isSettlement = !isRefund
+    && ['OUTSTANDING_SETTLEMENT', 'CREDIT_REFUND_SETTLEMENT'].includes(pt);
+  const isNonSale = pt === 'BILTY_CHARGE';
+  return { isRefund, isSettlement, isReal: !isRefund && !isSettlement && !isNonSale };
 }
 
 async function lineTotalsForSales(saleIds) {
@@ -176,7 +183,8 @@ async function syncSales({
     's.payment_amount', 's.credit_amount', 's.status',
     's.customer_name', 's.customer_phone',
     's.created_at',
-    cols.has('sale_date') ? 's.sale_date' : 'NULL AS sale_date',
+    cols.has('sale_date') ? 'DATE(s.sale_date) AS sale_date' : 'NULL AS sale_date',
+    'DATE(s.created_at) AS business_created_at',
     cols.has('updated_at') ? 's.updated_at' : 'NULL AS updated_at',
     cols.has('deleted_at') ? 's.deleted_at' : 'NULL AS deleted_at',
     cols.has('shift_id') ? 's.shift_id' : 'NULL AS shift_id',
@@ -184,7 +192,9 @@ async function syncSales({
     cols.has('customer_id') ? 's.customer_id' : 'NULL AS customer_id',
   ].join(', ');
 
-  const dateExpr = `COALESCE(s.sale_date, ${tzSqlDate('s.created_at')})`;
+  const dateExpr = cols.has('sale_date')
+    ? 'COALESCE(DATE(s.sale_date), DATE(s.created_at))'
+    : 'DATE(s.created_at)';
   let cursor = 0;
   let written = 0;
   let maxId = 0;
@@ -220,7 +230,10 @@ async function syncSales({
       maxId = Math.max(maxId, id);
       cursor = Math.max(cursor, id);
 
-      const dateKey = saleBusinessDate(row);
+      const dateKey = saleBusinessDate({
+        sale_date: row.sale_date,
+        created_at: row.business_created_at,
+      });
       if (dateKey == null) continue;
       dateKeySet.add(dateKey);
       const { isRefund, isSettlement, isReal } = classifySale(row);
@@ -426,17 +439,17 @@ async function syncSaleItems({
   const dateKeySet = new Set();
 
   const saleDateExpr = saleCols.has('sale_date')
-    ? `COALESCE(s.sale_date, ${tzSqlDate('s.created_at')})`
-    : tzSqlDate('s.created_at');
+    ? 'COALESCE(DATE(s.sale_date), DATE(s.created_at))'
+    : 'DATE(s.created_at)';
   const dateExpr = saleDateExpr;
 
   const select = [
     'si.id', 'si.sale_id', 'si.inventory_item_id', 'si.clinic_service_id',
     'si.sku', 'si.name', 'si.quantity', 'si.unit_price', 'si.discount', 'si.total',
     'ii.cost_price',
-    's.scope_type', 's.scope_id', 's.user_id',
-    saleCols.has('sale_date') ? 's.sale_date' : 'NULL AS sale_date',
-    's.created_at AS sale_created_at',
+    's.invoice_no', 's.scope_type', 's.scope_id', 's.user_id',
+    saleCols.has('sale_date') ? 'DATE(s.sale_date) AS sale_date' : 'NULL AS sale_date',
+    'DATE(s.created_at) AS sale_created_at',
     saleCols.has('credit_status') ? 's.credit_status' : 'NULL AS credit_status',
     's.payment_method', 's.payment_type',
   ].join(', ');
