@@ -16,7 +16,6 @@ const {
   todayDateKey,
   shiftDateKey,
 } = require('./dateKeys');
-const { SOURCE_TIMEZONE, REPORT_TIMEZONE } = require('../../utils/reportDate');
 
 const num = (v) => {
   const n = Number(v);
@@ -191,8 +190,8 @@ const contextKey = (ctx) => JSON.stringify(ctx);
 function emptySalesReport() {
   return {
     totalSales: 0,
-    totalInvoices: 0,
     totalTransactions: 0,
+    totalInvoices: 0,
     totalRevenue: 0,
     averageTicket: 0,
     grossProfit: 0,
@@ -243,12 +242,12 @@ async function getSalesReports(user, query = {}) {
 
     const [kpiRows] = await dwPool.execute(
       `SELECT
+         COALESCE(SUM(a.transaction_count), 0) AS total_sales,
         COALESCE(SUM(a.sale_count), 0)        AS total_invoices,
         COALESCE(SUM(CASE WHEN a.payment_group IN ('CASH', 'CARD', 'MOBILE')
                           THEN a.sale_count ELSE 0 END), 0) AS fully_paid_count,
         COALESCE(SUM(CASE WHEN a.payment_group = 'FULLY_CREDIT'
                           THEN a.transaction_count ELSE 0 END), 0) AS product_credit_count,
-         COALESCE(SUM(a.transaction_count), 0) AS total_sales,
          COALESCE(SUM(a.product_sales), 0)     AS product_revenue,
          COALESCE(SUM(a.clinic_sales), 0)      AS clinic_revenue,
          COALESCE(SUM(a.product_sales), 0)     AS total_revenue,
@@ -439,8 +438,8 @@ async function getSalesReports(user, query = {}) {
 
     return {
       totalSales,
-      totalInvoices: num(k.total_invoices),
       totalTransactions: totalSales,
+      totalInvoices: num(k.total_invoices),
       totalRevenue,
       clinicRevenue: num(k.clinic_revenue),
       // Average ticket excludes FULLY_CREDIT bills so a single large unpaid
@@ -537,14 +536,6 @@ async function getShiftSessionsReport(user, query = {}) {
     sessions: 0,
     initial_cash: 0,
     cash_sales: 0,
-    cash_settlements: 0,
-    partial_cash: 0,
-    card_sales: 0,
-    mobile_sales: 0,
-    credit_sales: 0,
-    partial_credit: 0,
-    discount: 0,
-    cash_refunds: 0,
     cash_expenses: 0,
     total_sales: 0,
     final_cash: 0,
@@ -567,8 +558,8 @@ async function getShiftSessionsReport(user, query = {}) {
               h.shift_id,
               u.user_id,
               h.status,
-              DATE_FORMAT(CONVERT_TZ(h.actual_start_time, '${SOURCE_TIMEZONE}', '${REPORT_TIMEZONE}'), '%Y-%m-%d %H:%i:%s') AS actual_start_time,
-              DATE_FORMAT(CONVERT_TZ(h.actual_end_time, '${SOURCE_TIMEZONE}', '${REPORT_TIMEZONE}'), '%Y-%m-%d %H:%i:%s') AS actual_end_time,
+              CAST(h.actual_start_time AS CHAR) AS actual_start_time,
+              CAST(h.actual_end_time AS CHAR) AS actual_end_time,
               h.initial_cash,
               h.final_cash,
               h.shift_name,
@@ -584,7 +575,6 @@ async function getShiftSessionsReport(user, query = {}) {
                  FROM fact_sales f
                 WHERE f.scope_key = h.scope_key
                   AND f.user_key = h.user_key
-                  AND f.is_real_sale = 1
                   AND f.status = 'COMPLETED'
                   AND f.deleted_at IS NULL
                   AND f.created_at_utc >= h.actual_start_utc
@@ -593,57 +583,33 @@ async function getShiftSessionsReport(user, query = {}) {
                  FROM fact_sales f
                 WHERE f.scope_key = h.scope_key
                   AND f.user_key = h.user_key
-                  AND f.is_real_sale = 1
                   AND f.status = 'COMPLETED'
                   AND f.deleted_at IS NULL
                   AND f.created_at_utc >= h.actual_start_utc
                   AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS total_sales,
-              (SELECT COALESCE(SUM(f.payment_amount), 0)
-                  FROM fact_sales f
-                 WHERE f.scope_key = h.scope_key
-                   AND f.user_key = h.user_key
-                   AND f.payment_method = 'CASH'
-                   AND f.is_real_sale = 1
-                   AND f.status = 'COMPLETED'
-                   AND f.deleted_at IS NULL
-                   AND f.created_at_utc >= h.actual_start_utc
-                   AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS cash_sales,
-              (SELECT COALESCE(SUM(f.payment_amount), 0)
+              (SELECT COALESCE(SUM(f.total), 0)
                  FROM fact_sales f
                 WHERE f.scope_key = h.scope_key
                   AND f.user_key = h.user_key
                   AND f.payment_method = 'CASH'
-                  AND f.is_settlement = 1
                   AND f.status = 'COMPLETED'
                   AND f.deleted_at IS NULL
                   AND f.created_at_utc >= h.actual_start_utc
-                  AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS cash_settlements,
-              (SELECT COALESCE(SUM(f.payment_amount), 0)
-                 FROM fact_sales f
-                WHERE f.scope_key = h.scope_key
-                  AND f.user_key = h.user_key
-                  AND f.payment_method = 'CASH'
-                  AND f.payment_type = 'PARTIAL_PAYMENT'
-                  AND f.status = 'COMPLETED'
-                  AND f.deleted_at IS NULL
-                  AND f.created_at_utc >= h.actual_start_utc
-                  AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS partial_cash,
-              (SELECT COALESCE(SUM(f.payment_amount), 0)
+                  AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS cash_sales,
+              (SELECT COALESCE(SUM(f.total), 0)
                  FROM fact_sales f
                 WHERE f.scope_key = h.scope_key
                   AND f.user_key = h.user_key
                   AND f.payment_method = 'CARD'
-                  AND f.is_real_sale = 1
                   AND f.status = 'COMPLETED'
                   AND f.deleted_at IS NULL
                   AND f.created_at_utc >= h.actual_start_utc
                   AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS card_sales,
-              (SELECT COALESCE(SUM(f.payment_amount), 0)
+              (SELECT COALESCE(SUM(f.total), 0)
                  FROM fact_sales f
                 WHERE f.scope_key = h.scope_key
                   AND f.user_key = h.user_key
                   AND f.payment_method = 'MOBILE_PAYMENT'
-                  AND f.is_real_sale = 1
                   AND f.status = 'COMPLETED'
                   AND f.deleted_at IS NULL
                   AND f.created_at_utc >= h.actual_start_utc
@@ -653,40 +619,10 @@ async function getShiftSessionsReport(user, query = {}) {
                 WHERE f.scope_key = h.scope_key
                   AND f.user_key = h.user_key
                   AND f.payment_method = 'FULLY_CREDIT'
-                  AND f.is_real_sale = 1
                   AND f.status = 'COMPLETED'
                   AND f.deleted_at IS NULL
                   AND f.created_at_utc >= h.actual_start_utc
                   AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS credit_sales,
-              (SELECT COALESCE(SUM(CASE WHEN COALESCE(f.payment_amount, 0) = 0 THEN f.total ELSE f.payment_amount END), 0)
-                 FROM fact_sales f
-                WHERE f.scope_key = h.scope_key
-                  AND f.user_key = h.user_key
-                  AND f.is_refund = 1
-                  AND UPPER(f.payment_method) IN ('CASH', 'CASH_REFUND')
-                  AND f.status = 'COMPLETED'
-                  AND f.deleted_at IS NULL
-                  AND f.created_at_utc >= h.actual_start_utc
-                  AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS cash_refunds,
-              (SELECT COALESCE(SUM(f.credit_amount), 0)
-                 FROM fact_sales f
-                WHERE f.scope_key = h.scope_key
-                  AND f.user_key = h.user_key
-                  AND (f.payment_type = 'PARTIAL_PAYMENT' OR (f.credit_amount > 0 AND f.payment_amount > 0))
-                  AND f.is_real_sale = 1
-                  AND f.status = 'COMPLETED'
-                  AND f.deleted_at IS NULL
-                  AND f.created_at_utc >= h.actual_start_utc
-                  AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS partial_credit,
-              (SELECT COALESCE(SUM(f.discount), 0)
-                 FROM fact_sales f
-                WHERE f.scope_key = h.scope_key
-                  AND f.user_key = h.user_key
-                  AND f.is_real_sale = 1
-                  AND f.status = 'COMPLETED'
-                  AND f.deleted_at IS NULL
-                  AND f.created_at_utc >= h.actual_start_utc
-                  AND f.created_at_utc <= COALESCE(h.actual_end_utc, UTC_TIMESTAMP())) AS discount,
               (SELECT COALESCE(SUM(e.amount), 0)
                  FROM fact_expenses e
                 WHERE e.scope_key = h.scope_key
@@ -708,11 +644,9 @@ async function getShiftSessionsReport(user, query = {}) {
     const data = rows.map((row) => {
       const initialCash = num(row.initial_cash);
       const cashSales = num(row.cash_sales);
-      const cashSettlements = num(row.cash_settlements);
-      const cashRefunds = num(row.cash_refunds);
       const cashExpenses = num(row.cash_expenses);
       const finalCash = row.final_cash == null ? null : num(row.final_cash);
-      const expectedCash = initialCash + cashSales + cashSettlements + cashRefunds - cashExpenses;
+      const expectedCash = initialCash + cashSales - cashExpenses;
       return {
         ...row,
         initial_cash: initialCash,
@@ -720,11 +654,6 @@ async function getShiftSessionsReport(user, query = {}) {
         bill_count: num(row.bill_count),
         total_sales: num(row.total_sales),
         cash_sales: cashSales,
-        cash_settlements: cashSettlements,
-        partial_cash: num(row.partial_cash),
-        partial_credit: num(row.partial_credit),
-        discount: num(row.discount),
-        cash_refunds: cashRefunds,
         cash_expenses: cashExpenses,
         card_sales: num(row.card_sales),
         mobile_sales: num(row.mobile_sales),
@@ -738,15 +667,7 @@ async function getShiftSessionsReport(user, query = {}) {
       acc.sessions += 1;
       acc.initial_cash += row.initial_cash;
       acc.cash_sales += row.cash_sales;
-      acc.cash_settlements += row.cash_settlements;
-      acc.partial_cash += row.partial_cash;
-      acc.partial_credit += row.partial_credit;
-      acc.discount += row.discount;
-      acc.cash_refunds += row.cash_refunds;
       acc.cash_expenses += row.cash_expenses;
-      acc.card_sales += row.card_sales;
-      acc.mobile_sales += row.mobile_sales;
-      acc.credit_sales += row.credit_sales;
       acc.total_sales += row.total_sales;
       acc.final_cash += row.final_cash || 0;
       acc.expected_cash += row.expected_cash;
@@ -856,7 +777,6 @@ async function getClinicReports(user, query = {}) {
          INNER JOIN fact_sales f ON f.sale_id = i.sale_id
          INNER JOIN dim_clinic_service cs ON cs.service_key = i.service_key
         WHERE i.is_clinic_line = 1
-          AND f.is_real_sale = 1
           AND f.status = 'COMPLETED'
           AND f.deleted_at IS NULL
           AND f.clinic_eligible = 1
@@ -877,7 +797,6 @@ async function getClinicReports(user, query = {}) {
          LEFT JOIN dim_scope d ON d.scope_key = f.scope_key
          LEFT JOIN dim_user u ON u.user_key = f.user_key
         WHERE i.is_clinic_line = 1
-          AND f.is_real_sale = 1
           AND f.status = 'COMPLETED'
           AND f.deleted_at IS NULL
           AND f.clinic_eligible = 1
@@ -1230,7 +1149,6 @@ function emptyFinancialReport() {
     grossProfit: 0,
     grossProfitMargin: 0,
     totalExpenses: 0,
-    totalIncome: 0,
     netProfit: 0,
     netProfitMargin: 0,
     zakatDue: 0,
@@ -1301,7 +1219,7 @@ async function getFinancialReports(user, query = {}) {
     const salesFilter = filterSql('a', ctx, { includeUser: false });
     const [salesMonthRows] = await dwPool.execute(
       `SELECT d.month_key,
-              SUM(a.product_sales + a.clinic_sales) AS revenue,
+              SUM(a.gross_sales) AS revenue,
               SUM(a.sale_count)  AS sales_count,
               SUM(a.cogs)        AS cogs
          FROM agg_sales_daily a
@@ -1351,14 +1269,13 @@ async function getFinancialReports(user, query = {}) {
     const totalExpenses = monthRows.reduce((s, r) => s + num(r.expenses), 0);
     const totalIncome = monthRows.reduce((s, r) => s + num(r.income), 0);
     const grossProfit = totalRevenue - totalCogs;
-    const netProfit = grossProfit + totalIncome - totalExpenses;
+    const netProfit = grossProfit - totalExpenses;
 
     report.totalRevenue = totalRevenue;
     report.totalCostOfGoods = totalCogs;
     report.grossProfit = grossProfit;
     report.grossProfitMargin = totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0;
     report.totalExpenses = totalExpenses;
-    report.totalIncome = totalIncome;
     report.netProfit = netProfit;
     report.netProfitMargin = totalRevenue > 0 ? (netProfit / totalRevenue) * 100 : 0;
     report.operatingCashFlow = totalIncome;
@@ -1369,14 +1286,12 @@ async function getFinancialReports(user, query = {}) {
       const revenue = num(r.revenue);
       const cogs = num(r.cogs);
       const expenses = num(r.expenses);
-      const income = num(r.income);
       return {
         month: monthKeyToYearMonth(r.month_key),
         revenue,
         cogs,
         expenses,
-        income,
-        profit: revenue - cogs + income - expenses,
+        profit: revenue - cogs - expenses,
       };
     });
     report.expensesByPeriod = monthRows
@@ -1470,7 +1385,6 @@ async function getWarehouseStatus() {
   const [counts] = await dwPool.query(
     `SELECT
        (SELECT COUNT(*) FROM fact_sales) AS fact_sales,
-       (SELECT COUNT(*) FROM fact_sales_returns) AS fact_sales_returns,
        (SELECT COUNT(*) FROM fact_sale_items) AS fact_sale_items,
        (SELECT COUNT(*) FROM fact_inventory_movements) AS fact_inventory_movements,
        (SELECT COUNT(*) FROM fact_ledger_entries) AS fact_ledger_entries,
